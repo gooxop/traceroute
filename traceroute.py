@@ -5,6 +5,7 @@ import argparse
 import ipaddress
 import math
 import random
+import re
 import socket
 import sys
 import time
@@ -27,6 +28,7 @@ except ImportError:
 
 
 WHOIS_TIMEOUT = 3.0
+WHOIS_FALLBACK = "whois.radb.net"
 
 
 def positive_float(value: str) -> float:
@@ -43,12 +45,12 @@ def positive_int(value: str) -> int:
     return number
 
 
-def whois_asn(address: str) -> Optional[str]:
-    """Получает ASN через обычный WHOIS-запрос к сервису Team Cymru."""
+def _whois_query(server: str, query: str) -> Optional[str]:
+    """Отправляет запрос на TCP/43 и возвращает ответ WHOIS-сервера."""
     try:
-        with socket.create_connection(("whois.cymru.com", 43), timeout=WHOIS_TIMEOUT) as conn:
+        with socket.create_connection((server, 43), timeout=WHOIS_TIMEOUT) as conn:
             conn.settimeout(WHOIS_TIMEOUT)
-            conn.sendall(f"-v {address}\r\n".encode("ascii"))
+            conn.sendall(f"{query}\r\n".encode("ascii"))
             chunks = []
             total_bytes = 0
             while total_bytes < 65536:
@@ -62,12 +64,43 @@ def whois_asn(address: str) -> Optional[str]:
                 total_bytes += len(data)
     except OSError:
         return None
+    return b"".join(chunks).decode("utf-8", errors="replace")
 
-    for line in b"".join(chunks).decode("utf-8", errors="replace").splitlines():
-        fields = [field.strip() for field in line.split("|")]
-        if fields and fields[0].isdigit():
-            return f"AS{fields[0]}"
+
+def _asn_from_response(response: Optional[str]) -> Optional[str]:
+    if response is None:
+        return None
+
+    for line in response.splitlines():
+        key, separator, value = line.partition(":")
+        if not separator or key.strip().lower() not in ("origin", "originas", "aut-num"):
+            continue
+        match = re.search(r"(?i)\b(?:AS)?(\d+)\b", value)
+        if match:
+            return f"AS{match.group(1)}"
     return None
+
+
+def whois_asn(address: str) -> Optional[str]:
+    """Находит ASN по IP: IANA указывает ответственный региональный WHOIS-сервер."""
+    iana_response = _whois_query("whois.iana.org", address)
+    if iana_response is None:
+        return None
+
+    server = None
+    for field in ("whois", "refer"):
+        match = re.search(rf"(?im)^{field}:\s*([a-z0-9.-]+)", iana_response)
+        if match:
+            server = match.group(1).rstrip(".")
+            break
+    if server is None:
+        return None
+
+    asn = _asn_from_response(_whois_query(server, address))
+    if asn is None:
+        # В записях ARIN для прямых выделений поле OriginAS может быть пустым.
+        asn = _asn_from_response(_whois_query(WHOIS_FALLBACK, address))
+    return asn
 
 
 def make_packet(target: Union[ipaddress.IPv4Address, ipaddress.IPv6Address],
